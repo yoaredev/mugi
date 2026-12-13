@@ -1,0 +1,2155 @@
+--[=[
+    MugiHub Gen 2 - Server Tools
+    Base de abas + foco em Misc / troca de servidores.
+
+    Compatibilidade:
+      - Roblox executor com request/syn.request/http_request/request
+      - UI: https://github.com/ftgless/MugiGen2
+
+    Nota sobre os filtros:
+      A API pública de servidores do Roblox não expõe região/país nem os
+      níveis dos jogadores dos servidores remotos. Os modos "Gringo" e
+      "Nível baixo/alto" usam heurísticas e devem ser adaptados ao jogo.
+]=]
+
+local MugiHub = loadstring(game:HttpGet("https://raw.githubusercontent.com/ftgless/MugiGen2/main/UI"))()
+local Library = MugiHub.Library
+
+local Players = game:GetService("Players")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local Stats = game:GetService("Stats")
+local LocalPlayer = Players.LocalPlayer
+local PlaceId = game.PlaceId
+
+local Window = Library:CreateWindow({
+    Title = "MugiHub",
+    Description = "Server Tools",
+    SizeUi = UDim2.fromOffset(560, 340),
+    Keybind = Enum.KeyCode.RightControl,
+    Icon = "hub",
+    Bubble = {
+        Type = "Draggable",
+        Icon = "hub",
+        Size = 46,
+        Position = UDim2.new(0.05, 0, 0.12, 0),
+    },
+    Theme = "Ocean",
+    Style = "Sidebar",
+    ButtonStyle = "Card",
+    ToggleStyle = "Switch",
+})
+
+-- Estado simples para impedir vários teleports ao mesmo tempo.
+local Teleporting = false
+local RequestCooldown = false
+local MaxPages = 5
+
+-- Declaradas aqui e atribuídas na secção de combate (usadas na aba Misc).
+local DoStab, ToggleAutoStab
+
+local function Notify(content, kind)
+    Library:SetNotification({
+        Type = kind or "info",
+        Content = content,
+        Delay = 4,
+    })
+end
+
+local function GetRequest()
+    return request or http_request or (syn and syn.request) or (fluxus and fluxus.request)
+end
+
+local function GetJson(url)
+    local requestFn = GetRequest()
+    if requestFn then
+        local ok, response = pcall(requestFn, {
+            Url = url,
+            Method = "GET",
+            Headers = { ["Content-Type"] = "application/json" },
+        })
+        if not ok or not response then
+            return nil, "request falhou"
+        end
+
+        local status = tonumber(response.StatusCode or response.Status or 200)
+        if status < 200 or status >= 300 then
+            return nil, "HTTP " .. tostring(status)
+        end
+
+        local decodedOk, decoded = pcall(HttpService.JSONDecode, HttpService, response.Body)
+        if decodedOk then
+            return decoded
+        end
+        return nil, "JSON inválido"
+    end
+
+    -- Alguns executors oferecem apenas HttpGet.
+    local ok, body = pcall(function()
+        return game:HttpGet(url)
+    end)
+    if not ok then
+        return nil, "executor sem HTTP request"
+    end
+
+    local decodedOk, decoded = pcall(HttpService.JSONDecode, HttpService, body)
+    if decodedOk then
+        return decoded
+    end
+    return nil, "JSON inválido"
+end
+
+local function GetServers()
+    local servers = {}
+    local cursor = ""
+
+    for _ = 1, MaxPages do
+        local url = string.format(
+            "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=2&limit=100%s",
+            PlaceId,
+            cursor ~= "" and ("&cursor=" .. HttpService:UrlEncode(cursor)) or ""
+        )
+
+        local page, err = GetJson(url)
+        if not page then
+            return nil, err
+        end
+
+        for _, server in ipairs(page.data or {}) do
+            if server.id and server.id ~= game.JobId and (server.playing or 0) < (server.maxPlayers or math.huge) then
+                table.insert(servers, server)
+            end
+        end
+
+        cursor = page.nextPageCursor or ""
+        if cursor == "" then
+            break
+        end
+    end
+
+    return servers
+end
+
+local function Shuffle(list)
+    for i = #list, 2, -1 do
+        local j = math.random(1, i)
+        list[i], list[j] = list[j], list[i]
+    end
+    return list
+end
+
+local function GetPlayerLevel(player)
+    local leaderstats = player:FindFirstChild("leaderstats")
+    if not leaderstats then
+        return nil
+    end
+
+    for _, child in ipairs(leaderstats:GetChildren()) do
+        if string.lower(child.Name):find("level") or string.lower(child.Name) == "lvl" then
+            local value = tonumber(child.Value)
+            if value then
+                return value
+            end
+        end
+    end
+
+    return nil
+end
+
+local function CurrentAverageLevel()
+    local total, count = 0, 0
+    for _, player in ipairs(Players:GetPlayers()) do
+        local level = GetPlayerLevel(player)
+        if level then
+            total += level
+            count += 1
+        end
+    end
+    return count > 0 and (total / count) or nil
+end
+
+local function ChooseServer(mode, servers)
+    if #servers == 0 then
+        return nil
+    end
+
+    if mode == "menor" then
+        table.sort(servers, function(a, b)
+            return (a.playing or 0) < (b.playing or 0)
+        end)
+        return servers[1]
+    end
+
+    if mode == "gringo" then
+        -- A API pública não devolve região. Misturar servidores e evitar o
+        -- mais próximo por ping é apenas uma heurística, não uma garantia.
+        Shuffle(servers)
+        table.sort(servers, function(a, b)
+            return (a.playing or 0) > (b.playing or 0)
+        end)
+        return servers[math.random(1, math.min(#servers, 10))]
+    end
+
+    if mode == "baixo" or mode == "alto" then
+        -- Não existe nível remoto no endpoint público. Como aproximação,
+        -- usamos ocupação: servidores menores tendem a ser mais novos.
+        table.sort(servers, function(a, b)
+            return (a.playing or 0) < (b.playing or 0)
+        end)
+        if mode == "alto" then
+            table.sort(servers, function(a, b)
+                return (a.playing or 0) > (b.playing or 0)
+            end)
+        end
+        return servers[1]
+    end
+
+    return servers[math.random(1, #servers)]
+end
+
+local function JoinServer(mode, label)
+    if Teleporting then
+        Notify("Já existe um teleport em andamento.", "warning")
+        return
+    end
+    if RequestCooldown then
+        Notify("Aguarda alguns segundos antes de procurar novamente.", "warning")
+        return
+    end
+
+    Teleporting = true
+    RequestCooldown = true
+    task.delay(3, function()
+        RequestCooldown = false
+    end)
+
+    Notify("A procurar servidor: " .. label .. "...", "info")
+
+    task.spawn(function()
+        local servers, err = GetServers()
+        if not servers then
+            Teleporting = false
+            Notify("Não foi possível obter servidores: " .. tostring(err), "error")
+            return
+        end
+
+        local selected = ChooseServer(mode, servers)
+        if not selected then
+            Teleporting = false
+            Notify("Não encontrei um servidor disponível.", "warning")
+            return
+        end
+
+        Notify(string.format("A entrar em %s (%d/%d)...", label, selected.playing or 0, selected.maxPlayers or 0), "success")
+        local ok, err = pcall(function()
+            TeleportService:TeleportToPlaceInstance(PlaceId, selected.id, LocalPlayer)
+        end)
+
+        if not ok then
+            Teleporting = false
+            Notify("Falha no teleport: " .. tostring(err), "error")
+        end
+    end)
+end
+
+-- Aba principal: preparada para receber as próximas funções.
+local Main = Window:AddTab({
+    Name = "Main",
+    Icon = "home",
+    Color = "Ocean",
+    Description = "Funções principais do hub.",
+})
+Main:AddSection("Estado"):AddLabel("MugiHub Gen 2 carregado. Usa a aba Misc para trocar de servidor.")
+
+-- Aba solicitada para a primeira fase.
+local Misc = Window:AddTab({
+    Name = "Misc",
+    Icon = "shuffle",
+    Color = "Violet",
+    Description = "Ferramentas de servidor e teleporte.",
+})
+
+local ServerSection = Misc:AddSection("Server Hop")
+ServerSection:AddButton({
+    Name = "Join em outro server",
+    Icon = "shuffle",
+    Hint = "servidor aleatório",
+    Callback = function()
+        JoinServer("outro", "servidor aleatório")
+    end,
+})
+ServerSection:AddButton({
+    Name = "Join server menor",
+    Icon = "minus-circle",
+    Hint = "menos jogadores",
+    Callback = function()
+        JoinServer("menor", "servidor menor")
+    end,
+})
+ServerSection:AddButton({
+    Name = "Join server gringo",
+    Icon = "globe",
+    Hint = "heurística; região não é exposta pela API",
+    Callback = function()
+        JoinServer("gringo", "servidor gringo")
+    end,
+})
+ServerSection:AddButton({
+    Name = "Join com nível baixo",
+    Icon = "trending-down",
+    Hint = "aproximação por ocupação",
+    Callback = function()
+        JoinServer("baixo", "nível baixo")
+    end,
+})
+ServerSection:AddButton({
+    Name = "Join com nível alto",
+    Icon = "trending-up",
+    Hint = "aproximação por ocupação",
+    Callback = function()
+        JoinServer("alto", "nível alto")
+    end,
+})
+
+local InfoSection = Misc:AddSection("Limitações da API")
+InfoSection:AddParagraph({
+    "Nota",
+    "Região e nível remoto não aparecem na API pública. Os dois botões usam heurísticas; para um filtro real, precisamos do nome do jogo e do caminho exato do leaderstats.",
+})
+InfoSection:AddButton({
+    Name = "Ver nível médio deste server",
+    Icon = "bar-chart-2",
+    Callback = function()
+        local average = CurrentAverageLevel()
+        if average then
+            Notify(string.format("Nível médio visível neste server: %.1f", average), "info")
+        else
+            Notify("Não encontrei leaderstats.Level/lvl neste jogo.", "warning")
+        end
+    end,
+})
+
+local KnifeSection = Misc:AddSection("Knife")
+local StabRange = 8
+local AutoStab = false
+
+KnifeSection:AddButton({
+    Name = "Stab",
+    Icon = "target",
+    Hint = "equipa a faca e desfere",
+    Callback = function()
+        DoStab()
+    end,
+})
+KnifeSection:AddButton({
+    Name = "Auto Stab",
+    Icon = "zap",
+    Hint = "alterna automático",
+    Callback = function()
+        ToggleAutoStab()
+    end,
+})
+KnifeSection:AddSlider({
+    Name = "Stab Range",
+    Min = 3,
+    Max = 20,
+    Default = 8,
+    Increment = 1,
+    Suffix = " studs",
+    Callback = function(value)
+        StabRange = value
+    end,
+})
+
+local SessionSection = Misc:AddSection("Sessão")
+local SessionLabel = SessionSection:AddLabel("FPS: -- | Ping: --")
+local RoundLabel = SessionSection:AddLabel("Mapa: -- | Vivos: --")
+SessionSection:AddButton({
+    Name = "Rejoin partida",
+    Icon = "refresh-cw",
+    Callback = function()
+        TeleportService:Teleport(PlaceId, LocalPlayer)
+    end,
+})
+SessionSection:AddButton({
+    Name = "Copiar JobId",
+    Icon = "copy",
+    Callback = function()
+        if setclipboard then
+            setclipboard(tostring(game.JobId))
+        end
+    end,
+})
+SessionSection:AddButton({
+    Name = "Copiar PlaceId",
+    Icon = "copy",
+    Callback = function()
+        if setclipboard then
+            setclipboard(tostring(PlaceId))
+        end
+    end,
+})
+task.spawn(function()
+    local last = os.clock()
+    while true do
+        local now = os.clock()
+        local fps = math.floor(1 / math.max(now - last, 0.001))
+        last = now
+        local ping = "--"
+        local ok, value = pcall(function()
+            return Stats.Network.ServerStatsItem["Data Ping"]:GetValueString()
+        end)
+        if ok and value then
+            ping = tostring(value)
+        end
+        SessionLabel.Set("FPS: " .. tostring(fps) .. " | Ping: " .. ping)
+        local mapName = "--"
+        local map = workspace:FindFirstChild("Map")
+        if map then
+            for _, child in ipairs(map:GetChildren()) do
+                if child:IsA("Model") or child:IsA("Folder") then
+                    mapName = child.Name
+                    break
+                end
+            end
+        end
+        local alive = 0
+        for _, player in ipairs(Players:GetPlayers()) do
+            local humanoid = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+            if humanoid and humanoid.Health > 0 then
+                alive += 1
+            end
+        end
+        RoundLabel.Set("Mapa: " .. mapName .. " | Vivos: " .. tostring(alive))
+        task.wait(1)
+    end
+end)
+
+-- Aba Visuals específica para Murder Mystery 2.
+local Visuals = Window:AddTab({
+    Name = "Visuals",
+    Icon = "eye",
+    Color = "Crimson",
+    Description = "ESP por papel: Murderer, Sheriff, Hero e Innocent.",
+})
+
+local VisualsEnabled = false
+local ShowNames = true
+local ShowDistance = true
+local ShowHealth = true
+local ShowHighlights = true
+local ShowBoxes = false
+local MaxVisualDistance = 1000
+local RoleFilter = "Todos"
+local VisualObjects = {}
+
+local RoleColors = {
+    Murderer = Color3.fromRGB(255, 55, 55),
+    Sheriff = Color3.fromRGB(65, 145, 255),
+    Hero = Color3.fromRGB(255, 205, 55),
+    Innocent = Color3.fromRGB(90, 230, 130),
+    Unknown = Color3.fromRGB(220, 220, 220),
+}
+
+local function FindRoleValue(player)
+    local attribute = player:GetAttribute("Role") or player:GetAttribute("role")
+    if type(attribute) == "string" and attribute ~= "" then
+        return attribute
+    end
+
+    for _, container in ipairs({ player, player:FindFirstChild("Data") }) do
+        if container then
+            for _, name in ipairs({ "Role", "role", "PlayerRole" }) do
+                local value = container:FindFirstChild(name)
+                if value and value:IsA("StringValue") and value.Value ~= "" then
+                    return value.Value
+                end
+            end
+        end
+    end
+
+    return nil
+end
+
+local function HasTool(player, toolName)
+    local backpack = player:FindFirstChildOfClass("Backpack")
+    local character = player.Character
+    return (backpack and backpack:FindFirstChild(toolName) ~= nil)
+        or (character and character:FindFirstChild(toolName) ~= nil)
+end
+
+local function GetMM2Role(player)
+    local explicitRole = FindRoleValue(player)
+    if explicitRole then
+        local normalized = string.lower(explicitRole)
+        if normalized:find("murder") then
+            return "Murderer"
+        elseif normalized:find("sheriff") then
+            return "Sheriff"
+        elseif normalized:find("hero") then
+            return "Hero"
+        elseif normalized:find("innocent") then
+            return "Innocent"
+        end
+    end
+
+    if HasTool(player, "Knife") then
+        return "Murderer"
+    end
+
+    local backpack = player:FindFirstChildOfClass("Backpack")
+    local character = player.Character
+    local hasBackpackGun = backpack and backpack:FindFirstChild("Gun") ~= nil
+    local hasCharacterGun = character and character:FindFirstChild("Gun") ~= nil
+
+    -- No MM2 padrão, a arma na Backpack normalmente indica Sheriff;
+    -- a arma no Character é usada como fallback para identificar Hero.
+    if hasBackpackGun then
+        return "Sheriff"
+    elseif hasCharacterGun then
+        return "Hero"
+    end
+
+    return "Innocent"
+end
+
+local function GetVisualParent()
+    local ok, coreGui = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    if ok and coreGui then
+        return coreGui
+    end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local VisualFolder = Instance.new("Folder")
+VisualFolder.Name = "MugiHubMM2Visuals"
+VisualFolder.Parent = GetVisualParent()
+
+local RainbowOnWin = false
+local WinDetected = false
+local RainbowHighlight
+local RainbowRunService = game:GetService("RunService")
+
+local function SetRainbowHighlight(enabled)
+    if not enabled then
+        if RainbowHighlight then
+            RainbowHighlight:Destroy()
+            RainbowHighlight = nil
+        end
+        return
+    end
+
+    local character = LocalPlayer.Character
+    if not character then
+        return
+    end
+
+    if not RainbowHighlight then
+        RainbowHighlight = Instance.new("Highlight")
+        RainbowHighlight.Name = "RainbowWinHighlight"
+        RainbowHighlight.Adornee = character
+        RainbowHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        RainbowHighlight.FillTransparency = 0.55
+        RainbowHighlight.OutlineTransparency = 0
+        RainbowHighlight.Parent = VisualFolder
+    else
+        RainbowHighlight.Adornee = character
+    end
+end
+
+RainbowRunService.RenderStepped:Connect(function()
+    if RainbowOnWin and WinDetected then
+        SetRainbowHighlight(true)
+        if RainbowHighlight then
+            local hue = (os.clock() % 5) / 5
+            RainbowHighlight.FillColor = Color3.fromHSV(hue, 1, 1)
+            RainbowHighlight.OutlineColor = Color3.fromHSV((hue + 0.18) % 1, 1, 1)
+        end
+    end
+end)
+
+LocalPlayer.CharacterAdded:Connect(function()
+    if RainbowOnWin and WinDetected then
+        task.wait(0.5)
+        SetRainbowHighlight(true)
+    end
+end)
+
+local function TextLooksLikeWin(text)
+    text = string.lower(tostring(text or ""))
+    return text:find("victory")
+        or text:find("you win")
+        or text:find("you won")
+        or text:find("innocents win")
+        or text:find("murderer wins")
+        or text:find("sheriff wins")
+        or text:find("winner")
+end
+
+task.spawn(function()
+    while true do
+        if RainbowOnWin and not WinDetected then
+            local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            if playerGui then
+                for _, object in ipairs(playerGui:GetDescendants()) do
+                    if (object:IsA("TextLabel") or object:IsA("TextButton"))
+                        and TextLooksLikeWin(object.Text)
+                    then
+                        WinDetected = true
+                        break
+                    end
+                end
+            end
+        end
+        task.wait(0.5)
+    end
+end)
+
+local function DestroyVisual(player)
+    local objects = VisualObjects[player]
+    if objects then
+        for _, object in pairs(objects) do
+            if object and object.Destroy then
+                object:Destroy()
+            end
+        end
+        VisualObjects[player] = nil
+    end
+end
+
+local function CreateVisual(player)
+    if player == LocalPlayer or not player.Character then
+        return nil
+    end
+
+    local character = player.Character
+    local head = character:FindFirstChild("Head")
+    local root = character:FindFirstChild("HumanoidRootPart")
+    if not head or not root then
+        return nil
+    end
+
+    local highlight = Instance.new("Highlight")
+    highlight.Name = "RoleHighlight"
+    highlight.Adornee = character
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.FillTransparency = 0.72
+    highlight.OutlineTransparency = 0
+    highlight.Parent = VisualFolder
+
+    local box = Instance.new("SelectionBox")
+    box.Name = "RoleBox"
+    box.Adornee = character
+    box.LineThickness = 0.035
+    box.SurfaceTransparency = 1
+    box.Parent = VisualFolder
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "RoleTag"
+    billboard.Adornee = head
+    billboard.AlwaysOnTop = true
+    billboard.MaxDistance = 1500
+    billboard.Size = UDim2.fromOffset(210, 56)
+    billboard.StudsOffset = Vector3.new(0, 3.2, 0)
+    billboard.Parent = VisualFolder
+
+    local label = Instance.new("TextLabel")
+    label.Name = "Info"
+    label.BackgroundTransparency = 1
+    label.Size = UDim2.fromScale(1, 1)
+    label.Font = Enum.Font.GothamBold
+    label.TextScaled = false
+    label.TextSize = 13
+    label.TextStrokeTransparency = 0.25
+    label.TextWrapped = true
+    label.Parent = billboard
+
+    local objects = {
+        Highlight = highlight,
+        Box = box,
+        Billboard = billboard,
+        Label = label,
+    }
+    VisualObjects[player] = objects
+    return objects
+end
+
+local function UpdateVisual(player)
+    if not VisualsEnabled or player == LocalPlayer then
+        return
+    end
+
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not character or not humanoid or not root or humanoid.Health <= 0 then
+        DestroyVisual(player)
+        return
+    end
+
+    local localRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local distance = localRoot and (localRoot.Position - root.Position).Magnitude or 0
+    if distance > MaxVisualDistance then
+        DestroyVisual(player)
+        return
+    end
+
+    local role = GetMM2Role(player)
+    if RoleFilter ~= "Todos" and role ~= RoleFilter then
+        DestroyVisual(player)
+        return
+    end
+
+    local objects = VisualObjects[player] or CreateVisual(player)
+    if not objects then
+        return
+    end
+
+    local color = RoleColors[role] or RoleColors.Unknown
+    local parts = {}
+
+    if ShowNames then
+        table.insert(parts, player.DisplayName .. " [" .. role .. "]")
+    end
+
+    if ShowDistance and LocalPlayer.Character then
+        if localRoot then
+            table.insert(parts, tostring(math.floor(distance)) .. " studs")
+        end
+    end
+
+    if ShowHealth then
+        table.insert(parts, "HP " .. math.floor(humanoid.Health) .. "/" .. math.floor(humanoid.MaxHealth))
+    end
+
+    objects.Label.Text = table.concat(parts, "\n")
+    objects.Label.TextColor3 = color
+    objects.Label.Visible = ShowNames or ShowDistance or ShowHealth
+    objects.Billboard.Enabled = objects.Label.Visible
+    objects.Highlight.Enabled = ShowHighlights
+    objects.Highlight.FillColor = color
+    objects.Highlight.OutlineColor = color
+    objects.Box.Visible = ShowBoxes
+    objects.Box.Color3 = color
+end
+
+local function ClearVisuals()
+    for player in pairs(VisualObjects) do
+        DestroyVisual(player)
+    end
+end
+
+local function SetVisualsEnabled(enabled)
+    VisualsEnabled = enabled
+
+    if not enabled then
+        ClearVisuals()
+        return
+    end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        UpdateVisual(player)
+    end
+end
+
+task.spawn(function()
+    while true do
+        if VisualsEnabled then
+            for _, player in ipairs(Players:GetPlayers()) do
+                UpdateVisual(player)
+            end
+        end
+        task.wait(0.25)
+    end
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    DestroyVisual(player)
+end)
+
+local VisualSection = Visuals:AddSection("MM2 Role ESP")
+VisualSection:AddToggle({
+    Name = "ESP geral",
+    Default = false,
+    Callback = SetVisualsEnabled,
+})
+VisualSection:AddToggle({
+    Name = "Nome e papel",
+    Default = true,
+    Callback = function(value)
+        ShowNames = value
+    end,
+})
+VisualSection:AddToggle({
+    Name = "Distância",
+    Default = true,
+    Callback = function(value)
+        ShowDistance = value
+    end,
+})
+VisualSection:AddToggle({
+    Name = "Vida",
+    Default = true,
+    Callback = function(value)
+        ShowHealth = value
+    end,
+})
+VisualSection:AddToggle({
+    Name = "Highlight através da parede",
+    Default = true,
+    Callback = function(value)
+        ShowHighlights = value
+    end,
+})
+VisualSection:AddToggle({
+    Name = "Box ESP",
+    Default = false,
+    Callback = function(value)
+        ShowBoxes = value
+    end,
+})
+VisualSection:AddDropdown({
+    Name = "Filtro de papel",
+    Options = { "Todos", "Murderer", "Sheriff", "Hero", "Innocent" },
+    Default = "Todos",
+    Callback = function(value)
+        RoleFilter = type(value) == "table" and value[1] or value
+    end,
+})
+VisualSection:AddSlider({
+    Name = "Distância máxima",
+    Min = 100,
+    Max = 2000,
+    Default = 1000,
+    Increment = 50,
+    Suffix = " studs",
+    Callback = function(value)
+        MaxVisualDistance = value
+    end,
+})
+VisualSection:AddToggle({
+    Name = "Arco-íris no corpo ao ganhar",
+    Default = false,
+    Callback = function(value)
+        RainbowOnWin = value
+        if not value then
+            SetRainbowHighlight(false)
+        end
+    end,
+})
+
+local LegendSection = Visuals:AddSection("Legenda")
+LegendSection:AddLabel("Murderer = vermelho | Sheriff = azul")
+LegendSection:AddLabel("Hero = amarelo | Innocent = verde")
+
+-- Aba Movement para ajustes de movimento durante a partida.
+local Movement = Window:AddTab({
+    Name = "Movement",
+    Icon = "move",
+    Color = "Emerald",
+    Description = "Velocidade, salto e mobilidade.",
+})
+
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local MovementEnabled = false
+local InfiniteJump = false
+local Noclip = false
+local WalkSpeed = 16
+local JumpPower = 50
+local DefaultWalkSpeed = 16
+local DefaultJumpPower = 50
+
+local function GetHumanoid()
+    local character = LocalPlayer.Character
+    return character and character:FindFirstChildOfClass("Humanoid")
+end
+
+local function ApplyMovement()
+    local humanoid = GetHumanoid()
+    if not humanoid then
+        return
+    end
+
+    if MovementEnabled then
+        humanoid.WalkSpeed = WalkSpeed
+        humanoid.UseJumpPower = true
+        humanoid.JumpPower = JumpPower
+    else
+        humanoid.WalkSpeed = DefaultWalkSpeed
+        humanoid.UseJumpPower = true
+        humanoid.JumpPower = DefaultJumpPower
+    end
+end
+
+local function RestoreCollision()
+    local character = LocalPlayer.Character
+    if not character then
+        return
+    end
+
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") then
+            part.CanCollide = true
+        end
+    end
+end
+
+RunService.Heartbeat:Connect(function()
+    if MovementEnabled then
+        ApplyMovement()
+    end
+
+    if Noclip and LocalPlayer.Character then
+        for _, part in ipairs(LocalPlayer.Character:GetDescendants()) do
+            if part:IsA("BasePart") then
+                part.CanCollide = false
+            end
+        end
+    end
+end)
+
+UserInputService.JumpRequest:Connect(function()
+    if InfiniteJump and MovementEnabled then
+        local humanoid = GetHumanoid()
+        if humanoid then
+            humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+        end
+    end
+end)
+
+LocalPlayer.CharacterAdded:Connect(function(character)
+    character:WaitForChild("Humanoid", 5)
+    task.wait(0.2)
+    ApplyMovement()
+end)
+
+local MovementSection = Movement:AddSection("Movement")
+MovementSection:AddToggle({
+    Name = "Movement ativado",
+    Default = false,
+    Callback = function(value)
+        MovementEnabled = value
+        if not value then
+            Noclip = false
+            RestoreCollision()
+        end
+        ApplyMovement()
+    end,
+})
+MovementSection:AddSlider({
+    Name = "WalkSpeed",
+    Min = 16,
+    Max = 100,
+    Default = 16,
+    Increment = 1,
+    Suffix = "",
+    Callback = function(value)
+        WalkSpeed = value
+        ApplyMovement()
+    end,
+})
+MovementSection:AddSlider({
+    Name = "JumpPower",
+    Min = 50,
+    Max = 150,
+    Default = 50,
+    Increment = 1,
+    Suffix = "",
+    Callback = function(value)
+        JumpPower = value
+        ApplyMovement()
+    end,
+})
+MovementSection:AddToggle({
+    Name = "Infinite Jump",
+    Default = false,
+    Callback = function(value)
+        InfiniteJump = value
+    end,
+})
+MovementSection:AddToggle({
+    Name = "Noclip",
+    Default = false,
+    Callback = function(value)
+        Noclip = value and MovementEnabled
+        if not Noclip then
+            RestoreCollision()
+        end
+    end,
+})
+
+MovementSection:AddButton({
+    Name = "Restaurar movimento",
+    Icon = "rotate-ccw",
+    Callback = function()
+        MovementEnabled = false
+        InfiniteJump = false
+        Noclip = false
+        WalkSpeed = DefaultWalkSpeed
+        JumpPower = DefaultJumpPower
+        RestoreCollision()
+        ApplyMovement()
+        Notify("Velocidade, salto e colisão restaurados.", "success")
+    end,
+})
+
+local Combat = Window:AddTab({
+    Name = "Combat",
+    Icon = "crosshair",
+    Color = "Crimson",
+    Description = "Targeting, mira visual e ações de combate.",
+})
+
+local CombatState = {
+    TargetMode = "Murderer",
+    Priority = "Mais próximo",
+    FOV = 90,
+    Range = 300,
+    IgnoreFriends = true,
+    IgnoreDead = true,
+    VisibleOnly = false,
+}
+local FOVCircleEnabled = false
+local CrosshairEnabled = false
+local FOVCircle
+local CrosshairFrame
+
+--[[
+    ------------------------------------------------------------------
+    Núcleo de combate.
+
+    Tudo aqui gira em volta de FindTarget, que aplica os filtros da aba
+    Combat (papel, prioridade, FOV, alcance, amigos, vida, visibilidade).
+    As ações reaproveitam o mesmo caminho: equipar -> mirar -> acionar.
+    ------------------------------------------------------------------
+]]
+
+local AutoShot = false
+local AutoGrab = false
+local AutoThrow = false
+local TargetLock = false
+local TargetHighlightEnabled = false
+local TargetHighlight
+local CurrentTarget
+
+local RoleWeight = {
+    Murderer = 3,
+    Sheriff = 2,
+    Hero = 1,
+    Innocent = 0,
+}
+
+local function GetLocalTool(name)
+    local character = LocalPlayer.Character
+    local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+    return (character and character:FindFirstChild(name)) or (backpack and backpack:FindFirstChild(name))
+end
+
+local function GetRoot()
+    local character = LocalPlayer.Character
+    return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+local function Equip(name)
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then
+        return nil
+    end
+
+    local tool = GetLocalTool(name)
+    if not tool then
+        return nil
+    end
+
+    if tool.Parent ~= character then
+        pcall(function()
+            humanoid:EquipTool(tool)
+        end)
+        task.wait(0.08)
+    end
+
+    return tool
+end
+
+local function AimAt(player)
+    local character = player and player.Character
+    local head = character and character:FindFirstChild("Head")
+    local camera = workspace.CurrentCamera
+    if not head or not camera then
+        return false
+    end
+
+    -- A arma do MM2 dispara na direção da câmara, por isso mexer na câmara
+    -- (e não no rato) é o que faz o tiro sair no alvo.
+    camera.CFrame = CFrame.new(camera.CFrame.Position, head.Position)
+    return true
+end
+
+local function InFOV(position)
+    local camera = workspace.CurrentCamera
+    if not camera then
+        return true
+    end
+
+    local delta = position - camera.CFrame.Position
+    if delta.Magnitude < 0.01 then
+        return true
+    end
+
+    local angle = math.deg(math.acos(math.clamp(camera.CFrame.LookVector:Dot(delta.Unit), -1, 1)))
+    return angle <= math.max(CombatState.FOV * 0.5, 2)
+end
+
+local function IsVisible(player)
+    local character = player.Character
+    local head = character and character:FindFirstChild("Head")
+    local camera = workspace.CurrentCamera
+    if not head or not camera then
+        return false
+    end
+
+    local params = RaycastParams.new()
+    local ok = pcall(function()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+    end)
+    if not ok then
+        params.FilterType = Enum.RaycastFilterType.Blacklist
+    end
+    params.FilterDescendantsInstances = { LocalPlayer.Character, character }
+
+    local result = workspace:Raycast(camera.CFrame.Position, head.Position - camera.CFrame.Position, params)
+    return result == nil
+end
+
+local function FindTarget(ignoreFov, ignoreWalls)
+    local myRoot = GetRoot()
+    if not myRoot or not workspace.CurrentCamera then
+        return nil
+    end
+
+    local best, bestScore = nil, math.huge
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local character = player.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+
+            if character and humanoid and root and (not CombatState.IgnoreDead or humanoid.Health > 0) then
+                local role = GetMM2Role(player)
+                local mode = CombatState.TargetMode
+
+                if mode == "Qualquer jogador" or role == mode then
+                    local distance = (root.Position - myRoot.Position).Magnitude
+
+                    if distance <= CombatState.Range and (ignoreFov or InFOV(root.Position)) then
+                        local allowed = true
+
+                        if CombatState.IgnoreFriends then
+                            local ok, isFriend = pcall(function()
+                                return LocalPlayer:IsFriendsWith(player.UserId)
+                            end)
+                            allowed = ok and not isFriend
+                        end
+
+                        if allowed and (ignoreWalls or not CombatState.VisibleOnly or IsVisible(player)) then
+                            local score
+                            if CombatState.Priority == "Menor vida" then
+                                score = humanoid.Health + (distance / 1000)
+                            elseif CombatState.Priority == "Papel mais perigoso" then
+                                score = ((10 - (RoleWeight[role] or 0) * 3) * 100) + distance
+                            else
+                                score = distance
+                            end
+
+                            if score < bestScore then
+                                best, bestScore = player, score
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return best
+end
+
+-- Botões de habilidade do MM2 (Throw / Invisible) ficam na PlayerGui.
+local function FindGuiButton(keyword)
+    local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    if not playerGui then
+        return nil
+    end
+
+    keyword = string.lower(keyword)
+    for _, object in ipairs(playerGui:GetDescendants()) do
+        if (object:IsA("TextButton") or object:IsA("ImageButton")) and object.Visible then
+            local name = string.lower(object.Name)
+            local text = object:IsA("TextButton") and string.lower(object.Text) or ""
+            if name:find(keyword) or text:find(keyword) then
+                return object
+            end
+        end
+    end
+
+    return nil
+end
+
+local function ClickButton(button)
+    if type(firesignal) == "function" then
+        firesignal(button.MouseButton1Click)
+        return true
+    end
+
+    -- Fallback para executores sem firesignal.
+    local vim = game:GetService("VirtualInputManager")
+    local center = button.AbsolutePosition + (button.AbsoluteSize / 2)
+    vim:SendMouseButtonEvent(center.X, center.Y, 0, true, game, 0)
+    task.wait(0.03)
+    vim:SendMouseButtonEvent(center.X, center.Y, 0, false, game, 0)
+    return true
+end
+
+DoStab = function()
+    local knife = Equip("Knife")
+    if not knife then
+        Notify("Faca não encontrada (precisas ser Murderer).", "warning")
+        return
+    end
+
+    pcall(function()
+        knife:Activate()
+    end)
+end
+
+local function DoShot()
+    local gun = Equip("Gun")
+    if not gun then
+        Notify("Arma não encontrada (precisas ser Sheriff ou Hero).", "warning")
+        return
+    end
+
+    local target = FindTarget()
+    if target then
+        AimAt(target)
+        task.wait(0.05)
+    end
+
+    pcall(function()
+        gun:Activate()
+    end)
+end
+
+local function DoWallbang()
+    local gun = Equip("Gun")
+    if not gun then
+        Notify("Arma não encontrada (precisas ser Sheriff ou Hero).", "warning")
+        return
+    end
+
+    -- Melhor esforço: escolhe o alvo ignorando paredes e dispara na direção dele.
+    local target = FindTarget(false, true)
+    if target then
+        AimAt(target)
+        task.wait(0.05)
+    end
+
+    pcall(function()
+        gun:Activate()
+    end)
+end
+
+local function DoThrowKnife()
+    local knife = Equip("Knife")
+    if not knife then
+        Notify("Faca não encontrada (precisas ser Murderer).", "warning")
+        return
+    end
+
+    local target = FindTarget()
+    if target then
+        AimAt(target)
+        task.wait(0.05)
+    end
+
+    local button = FindGuiButton("throw")
+    if not button then
+        Notify("Botão de arremesso não encontrado.", "warning")
+        return
+    end
+
+    ClickButton(button)
+end
+
+local function DoInvisible()
+    local button = FindGuiButton("invisib")
+    if not button then
+        Notify("Botão de invisibilidade não encontrado (só Murderer).", "warning")
+        return
+    end
+
+    ClickButton(button)
+end
+
+local function DoGrabGun(silent)
+    if GetLocalTool("Gun") then
+        if not silent then
+            Notify("Já tens uma arma.", "info")
+        end
+        return false
+    end
+
+    local root = GetRoot()
+    if not root then
+        return false
+    end
+
+    local dropped
+    for _, object in ipairs(workspace:GetChildren()) do
+        if object:IsA("Tool") and object.Name == "Gun" and object:FindFirstChild("Handle") then
+            dropped = object
+            break
+        end
+    end
+
+    if not dropped then
+        if not silent then
+            Notify("Nenhuma arma no chão.", "warning")
+        end
+        return false
+    end
+
+    local origin = root.CFrame
+    root.CFrame = dropped.Handle.CFrame + Vector3.new(0, 2.5, 0)
+    task.wait(0.3)
+
+    if dropped.Parent == workspace then
+        local humanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        if humanoid then
+            pcall(function()
+                humanoid:EquipTool(dropped)
+            end)
+        end
+        task.wait(0.15)
+    end
+
+    if root and root.Parent then
+        root.CFrame = origin
+    end
+
+    return true
+end
+
+local function SetTargetHighlight(player)
+    if not player then
+        if TargetHighlight then
+            TargetHighlight:Destroy()
+            TargetHighlight = nil
+        end
+        return
+    end
+
+    if not TargetHighlight then
+        TargetHighlight = Instance.new("Highlight")
+        TargetHighlight.Name = "MugiTargetHighlight"
+        TargetHighlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        TargetHighlight.FillTransparency = 0.6
+        TargetHighlight.FillColor = Color3.fromRGB(255, 70, 70)
+        TargetHighlight.OutlineColor = Color3.fromRGB(255, 130, 130)
+        TargetHighlight.Parent = VisualFolder
+    end
+
+    TargetHighlight.Adornee = player.Character
+end
+
+ToggleAutoStab = function()
+    AutoStab = not AutoStab
+    Notify("Auto Stab: " .. (AutoStab and "ON" or "OFF"), AutoStab and "success" or "info")
+end
+
+local function ToggleAutoShot()
+    AutoShot = not AutoShot
+    Notify("Auto Shot: " .. (AutoShot and "ON" or "OFF"), AutoShot and "success" or "info")
+end
+
+local function ToggleAutoGrab()
+    AutoGrab = not AutoGrab
+    Notify("Auto Grab Gun: " .. (AutoGrab and "ON" or "OFF"), AutoGrab and "success" or "info")
+end
+
+local function ToggleAutoThrow()
+    AutoThrow = not AutoThrow
+    Notify("Auto Throw Knife: " .. (AutoThrow and "ON" or "OFF"), AutoThrow and "success" or "info")
+end
+
+local function ToggleTargetLock()
+    TargetLock = not TargetLock
+    Notify("Target Lock: " .. (TargetLock and "ON" or "OFF"), TargetLock and "success" or "info")
+end
+
+local function ToggleFovCircle()
+    FOVCircleEnabled = not FOVCircleEnabled
+    if FOVCircle then
+        FOVCircle.Visible = FOVCircleEnabled
+    end
+    Notify("FOV circle: " .. (FOVCircleEnabled and "ON" or "OFF"), "info")
+end
+
+local function ToggleCrosshair()
+    CrosshairEnabled = not CrosshairEnabled
+    if CrosshairFrame then
+        CrosshairFrame.Visible = CrosshairEnabled
+    end
+    Notify("Crosshair: " .. (CrosshairEnabled and "ON" or "OFF"), "info")
+end
+
+-- Auto Stab: só aciona dentro do Stab Range e com alvo válido.
+task.spawn(function()
+    while true do
+        if AutoStab and LocalPlayer.Character then
+            local knife = GetLocalTool("Knife")
+            if knife then
+                local target = FindTarget(true)
+                local root = target and target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+                local myRoot = GetRoot()
+                if root and myRoot and (root.Position - myRoot.Position).Magnitude <= StabRange then
+                    if knife.Parent ~= LocalPlayer.Character then
+                        Equip("Knife")
+                    end
+                    pcall(function()
+                        knife:Activate()
+                    end)
+                end
+            end
+        end
+        task.wait(0.12)
+    end
+end)
+
+-- Auto Shot: mira, dispara e espera o cooldown da arma.
+task.spawn(function()
+    while true do
+        if AutoShot and LocalPlayer.Character then
+            local gun = GetLocalTool("Gun")
+            local target = gun and FindTarget()
+            if target then
+                if gun.Parent ~= LocalPlayer.Character then
+                    Equip("Gun")
+                end
+                AimAt(target)
+                task.wait(0.05)
+                pcall(function()
+                    gun:Activate()
+                end)
+                task.wait(0.15)
+            end
+        end
+        task.wait(0.05)
+    end
+end)
+
+-- Auto Throw Knife: só arremessa dentro de 120 studs.
+task.spawn(function()
+    while true do
+        if AutoThrow and LocalPlayer.Character then
+            local knife = GetLocalTool("Knife")
+            if knife then
+                local target = FindTarget()
+                local root = target and target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+                local myRoot = GetRoot()
+                if root and myRoot and (root.Position - myRoot.Position).Magnitude <= 120 then
+                    if knife.Parent ~= LocalPlayer.Character then
+                        Equip("Knife")
+                    end
+                    AimAt(target)
+                    task.wait(0.05)
+                    local button = FindGuiButton("throw")
+                    if button then
+                        ClickButton(button)
+                    end
+                    task.wait(1.2)
+                end
+            end
+        end
+        task.wait(0.1)
+    end
+end)
+
+-- Auto Grab Gun: procura arma no chão e vai buscar.
+task.spawn(function()
+    while true do
+        if AutoGrab and LocalPlayer.Character and not GetLocalTool("Gun") then
+            for _, object in ipairs(workspace:GetChildren()) do
+                if object:IsA("Tool") and object.Name == "Gun" then
+                    DoGrabGun(true)
+                    break
+                end
+            end
+        end
+        task.wait(0.5)
+    end
+end)
+
+-- Loop de target lock + highlight do alvo atual.
+task.spawn(function()
+    while true do
+        if TargetHighlightEnabled or TargetLock then
+            CurrentTarget = FindTarget()
+            SetTargetHighlight(TargetHighlightEnabled and CurrentTarget or nil)
+            if TargetLock and CurrentTarget then
+                AimAt(CurrentTarget)
+            end
+        elseif TargetHighlight then
+            SetTargetHighlight(nil)
+        end
+        task.wait(TargetLock and 0.03 or 0.15)
+    end
+end)
+
+local TargetSection = Combat:AddSection("Targeting")
+TargetSection:AddDropdown({
+    Name = "Target",
+    Options = { "Murderer", "Sheriff", "Hero", "Qualquer jogador" },
+    Default = "Murderer",
+    Callback = function(value)
+        CombatState.TargetMode = type(value) == "table" and value[1] or value
+    end,
+})
+TargetSection:AddDropdown({
+    Name = "Prioridade",
+    Options = { "Mais próximo", "Menor vida", "Papel mais perigoso" },
+    Default = "Mais próximo",
+    Callback = function(value)
+        CombatState.Priority = type(value) == "table" and value[1] or value
+    end,
+})
+TargetSection:AddSlider({
+    Name = "FOV",
+    Min = 10,
+    Max = 360,
+    Default = 90,
+    Increment = 1,
+    Suffix = "°",
+    Callback = function(value)
+        CombatState.FOV = value
+    end,
+})
+TargetSection:AddSlider({
+    Name = "Alcance",
+    Min = 25,
+    Max = 500,
+    Default = 300,
+    Increment = 5,
+    Suffix = " studs",
+    Callback = function(value)
+        CombatState.Range = value
+    end,
+})
+
+local FilterSection = Combat:AddSection("Filtros")
+FilterSection:AddToggle({
+    Name = "Ignorar amigos",
+    Default = true,
+    Callback = function(value)
+        CombatState.IgnoreFriends = value
+    end,
+})
+FilterSection:AddToggle({
+    Name = "Ignorar jogadores mortos",
+    Default = true,
+    Callback = function(value)
+        CombatState.IgnoreDead = value
+    end,
+})
+FilterSection:AddToggle({
+    Name = "Apenas alvo visível",
+    Default = false,
+    Callback = function(value)
+        CombatState.VisibleOnly = value
+    end,
+})
+
+local AimSection = Combat:AddSection("Aim visual")
+AimSection:AddToggle({
+    Name = "FOV circle",
+    Default = false,
+    Callback = function(value)
+        FOVCircleEnabled = value
+        if FOVCircle then
+            FOVCircle.Visible = value
+        end
+    end,
+})
+AimSection:AddToggle({
+    Name = "Target highlight",
+    Default = false,
+    Callback = function(value)
+        TargetHighlightEnabled = value
+        if not value then
+            SetTargetHighlight(nil)
+        end
+    end,
+})
+AimSection:AddToggle({
+    Name = "Crosshair personalizado",
+    Default = false,
+    Callback = function(value)
+        CrosshairEnabled = value
+        if CrosshairFrame then
+            CrosshairFrame.Visible = value
+        end
+    end,
+})
+
+local ActionSection = Combat:AddSection("Ações manuais")
+ActionSection:AddButton({
+    Name = "Shot",
+    Icon = "target",
+    Hint = "mira e dispara",
+    Callback = function()
+        DoShot()
+    end,
+})
+ActionSection:AddButton({
+    Name = "Throw Knife",
+    Icon = "navigation",
+    Hint = "mira e arremessa",
+    Callback = function()
+        DoThrowKnife()
+    end,
+})
+ActionSection:AddButton({
+    Name = "Grab Gun",
+    Icon = "package",
+    Hint = "vai até a arma no chão",
+    Callback = function()
+        DoGrabGun(false)
+    end,
+})
+
+local AutoSection = Combat:AddSection("Automação")
+AutoSection:AddButton({
+    Name = "Auto Shot",
+    Icon = "zap",
+    Hint = "alterna automático",
+    Callback = function()
+        ToggleAutoShot()
+    end,
+})
+AutoSection:AddButton({
+    Name = "Auto Grab Gun",
+    Icon = "crosshair",
+    Hint = "alterna automático",
+    Callback = function()
+        ToggleAutoGrab()
+    end,
+})
+AutoSection:AddButton({
+    Name = "Auto Throw Knife",
+    Icon = "send",
+    Hint = "alterna automático",
+    Callback = function()
+        ToggleAutoThrow()
+    end,
+})
+
+-- Aba GUI: painel de ações editável no ecrã.
+local GUI = Window:AddTab({
+    Name = "GUI",
+    Icon = "grid",
+    Color = "Amber",
+    Description = "Botões rápidos e editor da interface em jogo.",
+})
+
+local ActionGui = Instance.new("ScreenGui")
+ActionGui.Name = "MugiHubActionGui"
+ActionGui.ResetOnSpawn = false
+ActionGui.IgnoreGuiInset = true
+ActionGui.DisplayOrder = 9999
+ActionGui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+FOVCircle = Instance.new("Frame")
+FOVCircle.Name = "FOVCircle"
+FOVCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FOVCircle.Position = UDim2.fromScale(0.5, 0.5)
+FOVCircle.BackgroundTransparency = 1
+FOVCircle.Visible = FOVCircleEnabled
+FOVCircle.ZIndex = 20
+FOVCircle.Parent = ActionGui
+
+local FOVCorner = Instance.new("UICorner")
+FOVCorner.CornerRadius = UDim.new(1, 0)
+FOVCorner.Parent = FOVCircle
+
+local FOVStroke = Instance.new("UIStroke")
+FOVStroke.Color = Color3.fromRGB(255, 255, 255)
+FOVStroke.Transparency = 0.2
+FOVStroke.Thickness = 1
+FOVStroke.Parent = FOVCircle
+
+CrosshairFrame = Instance.new("Frame")
+CrosshairFrame.Name = "Crosshair"
+CrosshairFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+CrosshairFrame.Position = UDim2.fromScale(0.5, 0.5)
+CrosshairFrame.Size = UDim2.fromOffset(26, 26)
+CrosshairFrame.BackgroundTransparency = 1
+CrosshairFrame.Visible = CrosshairEnabled
+CrosshairFrame.ZIndex = 21
+CrosshairFrame.Parent = ActionGui
+
+local CrosshairVertical = Instance.new("Frame")
+CrosshairVertical.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+CrosshairVertical.BorderSizePixel = 0
+CrosshairVertical.Position = UDim2.fromScale(0.5, 0)
+CrosshairVertical.AnchorPoint = Vector2.new(0.5, 0)
+CrosshairVertical.Size = UDim2.fromOffset(2, 26)
+CrosshairVertical.Parent = CrosshairFrame
+
+local CrosshairHorizontal = Instance.new("Frame")
+CrosshairHorizontal.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+CrosshairHorizontal.BorderSizePixel = 0
+CrosshairHorizontal.Position = UDim2.fromScale(0, 0.5)
+CrosshairHorizontal.AnchorPoint = Vector2.new(0, 0.5)
+CrosshairHorizontal.Size = UDim2.fromOffset(26, 2)
+CrosshairHorizontal.Parent = CrosshairFrame
+
+RainbowRunService.RenderStepped:Connect(function()
+    if FOVCircle then
+        local diameter = math.clamp(CombatState.FOV * 2, 20, 720)
+        FOVCircle.Size = UDim2.fromOffset(diameter, diameter)
+        FOVCircle.Visible = FOVCircleEnabled
+    end
+    if CrosshairFrame then
+        CrosshairFrame.Visible = CrosshairEnabled
+    end
+end)
+
+local ActionFrame = Instance.new("Frame")
+ActionFrame.Name = "ActionPanel"
+ActionFrame.Position = UDim2.fromScale(0, 0)
+ActionFrame.Size = UDim2.fromScale(1, 1)
+ActionFrame.BackgroundTransparency = 1
+ActionFrame.BorderSizePixel = 0
+ActionFrame.Visible = true
+ActionFrame.ZIndex = 50
+ActionFrame.ClipsDescendants = false
+ActionFrame.Parent = ActionGui
+
+local ActionCorner = Instance.new("UICorner")
+ActionCorner.CornerRadius = UDim.new(0, 10)
+ActionCorner.Parent = ActionFrame
+
+local ActionStroke = Instance.new("UIStroke")
+ActionStroke.Color = Color3.fromRGB(80, 130, 255)
+ActionStroke.Transparency = 0.25
+ActionStroke.Enabled = false
+ActionStroke.Parent = ActionFrame
+
+local ActionPadding = Instance.new("UIPadding")
+ActionPadding.PaddingTop = UDim.new(0, 8)
+ActionPadding.PaddingBottom = UDim.new(0, 8)
+ActionPadding.PaddingLeft = UDim.new(0, 8)
+ActionPadding.PaddingRight = UDim.new(0, 8)
+ActionPadding.Parent = ActionFrame
+
+local ActionLayout = Instance.new("UIListLayout")
+ActionLayout.Padding = UDim.new(0, 6)
+ActionLayout.SortOrder = Enum.SortOrder.LayoutOrder
+ActionLayout.Parent = nil
+
+local ActionTitle = Instance.new("TextLabel")
+ActionTitle.Name = "Title"
+ActionTitle.BackgroundTransparency = 1
+ActionTitle.Size = UDim2.new(1, 0, 0, 20)
+ActionTitle.Font = Enum.Font.GothamBold
+ActionTitle.Text = "MugiHub GUI (arrasta quando desbloqueado)"
+ActionTitle.TextColor3 = Color3.fromRGB(235, 235, 245)
+ActionTitle.TextSize = 13
+ActionTitle.LayoutOrder = 0
+ActionTitle.Visible = false
+ActionTitle.Parent = ActionFrame
+
+local ActionButtons = {}
+local ButtonHandles = {}
+local ButtonSizes = {}
+local ButtonPositions = {}
+local ButtonSize = 34
+local ButtonTransparency = 0.05
+local ActionGuiVisible = true
+local ActionGuiLocked = true
+local ButtonVisibility = {
+    Shot = true,
+    Wallbang = true,
+    Invisible = true,
+}
+
+-- Dispatcher dos botões do painel: todos apontam para a mesma lógica da aba Combat.
+local function ActionCallback(name)
+    if name == "Shot" then
+        DoShot()
+    elseif name == "Wallbang" then
+        DoWallbang()
+    elseif name == "Invisible" then
+        DoInvisible()
+    elseif name == "Grab Gun" then
+        DoGrabGun(false)
+    elseif name == "Throw Knife" then
+        DoThrowKnife()
+    elseif name == "Auto Shot" then
+        ToggleAutoShot()
+    elseif name == "Auto Grab Gun" then
+        ToggleAutoGrab()
+    elseif name == "Auto Throw Knife" then
+        ToggleAutoThrow()
+    elseif name == "Target Lock" then
+        ToggleTargetLock()
+    elseif name == "FOV" then
+        ToggleFovCircle()
+    elseif name == "Crosshair" then
+        ToggleCrosshair()
+    elseif name == "ESP" then
+        SetVisualsEnabled(not VisualsEnabled)
+    end
+end
+
+local RefreshActionGui
+
+local function CreateActionButton(name, order)
+    ButtonVisibility[name] = true
+    ButtonSizes[name] = ButtonSize
+    ButtonPositions[name] = UDim2.fromScale(
+        0.78 + (math.floor((order - 1) / 6) * 0.11),
+        0.16 + (((order - 1) % 6) * 0.09)
+    )
+
+    local button = Instance.new("TextButton")
+    button.Name = name
+    button.BackgroundColor3 = Color3.fromRGB(30, 35, 52)
+    button.BackgroundTransparency = 0.05
+    button.BorderSizePixel = 0
+    button.Font = Enum.Font.GothamSemibold
+    button.Text = name
+    button.TextColor3 = Color3.fromRGB(240, 242, 255)
+    button.TextSize = 13
+    button.AutoButtonColor = true
+    button.ZIndex = 50
+    button.Visible = true
+    button.Size = UDim2.fromOffset(100, ButtonSize)
+    button.Position = ButtonPositions[name]
+    button.AnchorPoint = Vector2.new(0.5, 0.5)
+    button.LayoutOrder = order
+    button.Parent = ActionFrame
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 7)
+    corner.Parent = button
+
+    local handle = Instance.new("TextButton")
+    handle.Name = "ResizeHandle"
+    handle.AnchorPoint = Vector2.new(1, 1)
+    handle.Position = UDim2.fromScale(1, 1)
+    handle.Size = UDim2.fromOffset(18, 18)
+    handle.BackgroundTransparency = 1
+    handle.Font = Enum.Font.GothamBold
+    handle.Text = "↘"
+    handle.TextColor3 = Color3.fromRGB(255, 255, 255)
+    handle.TextSize = 14
+    handle.Visible = not ActionGuiLocked
+    handle.ZIndex = 3
+    handle.Parent = button
+
+    local resizing = false
+    local resizeStartX = 0
+    local resizeStartSize = ButtonSize
+
+    handle.InputBegan:Connect(function(input)
+        local isPointer = input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch
+        if ActionGuiLocked or not isPointer then
+            return
+        end
+
+        resizing = true
+        resizeStartX = input.Position.X
+        resizeStartSize = ButtonSizes[name] or ButtonSize
+
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                resizing = false
+            end
+        end)
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if not resizing or ActionGuiLocked then
+            return
+        end
+
+        if input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch
+        then
+            local delta = input.Position.X - resizeStartX
+            ButtonSizes[name] = math.clamp(resizeStartSize + delta, 24, 100)
+            RefreshActionGui()
+        end
+    end)
+
+    button.MouseButton1Click:Connect(function()
+        ActionCallback(name)
+    end)
+
+    ActionButtons[name] = button
+    ButtonHandles[name] = handle
+end
+
+CreateActionButton("Shot", 1)
+CreateActionButton("Wallbang", 2)
+CreateActionButton("Invisible", 3)
+CreateActionButton("Grab Gun", 4)
+CreateActionButton("Throw Knife", 5)
+CreateActionButton("Auto Shot", 6)
+CreateActionButton("Auto Grab Gun", 7)
+CreateActionButton("Auto Throw Knife", 8)
+CreateActionButton("Target Lock", 9)
+CreateActionButton("FOV", 10)
+CreateActionButton("Crosshair", 11)
+CreateActionButton("ESP", 12)
+
+RefreshActionGui = function()
+    ActionGui.Enabled = ActionGuiVisible
+    -- A camada ocupa o ecrã para posicionar os botões, mas não captura
+    -- cliques fora dos próprios botões; assim a janela Mugi continua utilizável.
+    ActionFrame.Active = false
+    -- O título só aparece desbloqueado: é a pega para arrastar o painel.
+    ActionTitle.Visible = not ActionGuiLocked
+
+    for name, button in pairs(ActionButtons) do
+        button.Visible = ButtonVisibility[name]
+        local size = ButtonSizes[name] or ButtonSize
+        button.Size = UDim2.fromOffset(math.max(88, math.floor(size * 2.8)), size)
+        button.Position = ButtonPositions[name]
+        button.BackgroundTransparency = ButtonTransparency
+        if ButtonHandles[name] then
+            ButtonHandles[name].Visible = not ActionGuiLocked and button.Visible
+        end
+    end
+end
+
+-- Arrastar o painel apenas quando a posição estiver desbloqueada.
+local dragging = false
+local dragStart
+local panelStart
+
+ActionTitle.InputBegan:Connect(function(input)
+    if ActionGuiLocked or input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+        return
+    end
+
+    dragging = true
+    dragStart = input.Position
+    panelStart = ActionFrame.Position
+
+    input.Changed:Connect(function()
+        if input.UserInputState == Enum.UserInputState.End then
+            dragging = false
+        end
+    end)
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if not dragging or ActionGuiLocked then
+        return
+    end
+
+    if input.UserInputType == Enum.UserInputType.MouseMovement then
+        local delta = input.Position - dragStart
+        ActionFrame.Position = UDim2.new(
+            panelStart.X.Scale,
+            panelStart.X.Offset + delta.X,
+            panelStart.Y.Scale,
+            panelStart.Y.Offset + delta.Y
+        )
+    end
+end)
+
+local EditorSection = GUI:AddSection("Editor de botões")
+EditorSection:AddToggle({
+    Name = "Mostrar botões",
+    Default = true,
+    Callback = function(value)
+        ActionGuiVisible = value
+        RefreshActionGui()
+    end,
+})
+EditorSection:AddToggle({
+    Name = "Locking",
+    Default = true,
+    Callback = function(value)
+        ActionGuiLocked = value
+        RefreshActionGui()
+    end,
+})
+EditorSection:AddSlider({
+    Name = "Tamanho dos botões",
+    Min = 24,
+    Max = 64,
+    Default = 34,
+    Increment = 1,
+    Suffix = " px",
+    Callback = function(value)
+        ButtonSize = value
+        for name in pairs(ButtonSizes) do
+            ButtonSizes[name] = value
+        end
+        RefreshActionGui()
+    end,
+})
+EditorSection:AddSlider({
+    Name = "Transparência dos botões",
+    Min = 0,
+    Max = 0.8,
+    Default = 0.05,
+    Increment = 0.05,
+    Suffix = "",
+    Callback = function(value)
+        ButtonTransparency = value
+        RefreshActionGui()
+    end,
+})
+EditorSection:AddButton({
+    Name = "Reposicionar botões",
+    Icon = "corner-up-right",
+    Callback = function()
+        ActionFrame.Position = UDim2.fromScale(0, 0)
+        local order = 0
+        for name, button in pairs(ActionButtons) do
+            order += 1
+            ButtonPositions[name] = UDim2.fromScale(
+                0.78 + (math.floor((order - 1) / 6) * 0.11),
+                0.16 + (((order - 1) % 6) * 0.09)
+            )
+            button.Position = ButtonPositions[name]
+        end
+        Notify("Botões reposicionados.", "success")
+    end,
+})
+
+local ButtonsSection = GUI:AddSection("Botões rápidos")
+ButtonsSection:AddToggle({
+    Name = "Mostrar Shot",
+    Default = true,
+    Callback = function(value)
+        ButtonVisibility.Shot = value
+        RefreshActionGui()
+    end,
+})
+ButtonsSection:AddToggle({
+    Name = "Mostrar Wallbang",
+    Default = true,
+    Callback = function(value)
+        ButtonVisibility.Wallbang = value
+        RefreshActionGui()
+    end,
+})
+ButtonsSection:AddToggle({
+    Name = "Mostrar Invisible",
+    Default = true,
+    Callback = function(value)
+        ButtonVisibility.Invisible = value
+        RefreshActionGui()
+    end,
+})
+ButtonsSection:AddToggle({
+    Name = "Mostrar Grab Gun",
+    Default = true,
+    Callback = function(value)
+        ButtonVisibility["Grab Gun"] = value
+        RefreshActionGui()
+    end,
+})
+ButtonsSection:AddToggle({
+    Name = "Mostrar Throw Knife",
+    Default = true,
+    Callback = function(value)
+        ButtonVisibility["Throw Knife"] = value
+        RefreshActionGui()
+    end,
+})
+ButtonsSection:AddToggle({
+    Name = "Mostrar Auto Shot",
+    Default = true,
+    Callback = function(value)
+        ButtonVisibility["Auto Shot"] = value
+        RefreshActionGui()
+    end,
+})
+ButtonsSection:AddToggle({
+    Name = "Mostrar Auto Grab Gun",
+    Default = true,
+    Callback = function(value)
+        ButtonVisibility["Auto Grab Gun"] = value
+        RefreshActionGui()
+    end,
+})
+ButtonsSection:AddToggle({
+    Name = "Mostrar Auto Throw Knife",
+    Default = true,
+    Callback = function(value)
+        ButtonVisibility["Auto Throw Knife"] = value
+        RefreshActionGui()
+    end,
+})
+ButtonsSection:AddToggle({
+    Name = "Mostrar Target Lock",
+    Default = true,
+    Callback = function(value)
+        ButtonVisibility["Target Lock"] = value
+        RefreshActionGui()
+    end,
+})
+ButtonsSection:AddToggle({
+    Name = "Mostrar FOV",
+    Default = true,
+    Callback = function(value)
+        ButtonVisibility.FOV = value
+        RefreshActionGui()
+    end,
+})
+ButtonsSection:AddToggle({
+    Name = "Mostrar Crosshair",
+    Default = true,
+    Callback = function(value)
+        ButtonVisibility.Crosshair = value
+        RefreshActionGui()
+    end,
+})
+ButtonsSection:AddToggle({
+    Name = "Mostrar ESP",
+    Default = true,
+    Callback = function(value)
+        ButtonVisibility.ESP = value
+        RefreshActionGui()
+    end,
+})
+
+RefreshActionGui()
+
+local Settings = Window:AddTab({
+    Name = "Settings",
+    Icon = "settings",
+    Color = "Mono",
+    Description = "Aparência da interface.",
+})
+Settings:AddSection("Appearance"):AddAppearance()
+Settings:AddSection("Configs"):AddConfigManager({})
+
+Library:SetNotification({
+    Type = "success",
+    Content = "MugiHub carregado. Abre a aba Misc.",
+    Delay = 4,
+})
